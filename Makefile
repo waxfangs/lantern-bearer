@@ -13,12 +13,13 @@ lanternbearer: main.c font_data.h
 # font_data.h and icon.png are made by bake_fonts.py / make_icon.py before this runs
 dist: lanternbearer
 > rm -rf dist
-> mkdir -p "dist/stock-os/Apps/LanternBearer" dist/knulli/ports/lanternbearer
-> cp lanternbearer launch.sh config.json icon.png controls.cfg README.txt "dist/stock-os/Apps/LanternBearer/"
-> cp LanternBearer.sh LanternBearer.sh.keys dist/knulli/ports/
-> cp lanternbearer controls.cfg README.txt dist/knulli/ports/lanternbearer/
-> chmod +x "dist/stock-os/Apps/LanternBearer/launch.sh" "dist/stock-os/Apps/LanternBearer/lanternbearer"
-> chmod +x dist/knulli/ports/LanternBearer.sh dist/knulli/ports/lanternbearer/lanternbearer
+> mkdir -p "dist/stock-os/Apps/LanternBearerOnline" dist/knulli/ports/lanternbearer-online
+> cp lanternbearer launch.sh config.json icon.png controls.cfg README.txt "dist/stock-os/Apps/LanternBearerOnline/"
+> cp LanternBearer.sh dist/knulli/ports/LanternBearerOnline.sh
+> cp LanternBearer.sh.keys dist/knulli/ports/LanternBearerOnline.sh.keys
+> cp lanternbearer controls.cfg README.txt dist/knulli/ports/lanternbearer-online/
+> chmod +x "dist/stock-os/Apps/LanternBearerOnline/launch.sh" "dist/stock-os/Apps/LanternBearerOnline/lanternbearer"
+> chmod +x dist/knulli/ports/LanternBearerOnline.sh dist/knulli/ports/lanternbearer-online/lanternbearer
 > cp README.txt dist/
 
 clean:

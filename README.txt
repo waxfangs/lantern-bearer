@@ -1,5 +1,8 @@
-LANTERN BEARER - the first floor (v0.3)
-=======================================
+LANTERN BEARER ONLINE - test build (v0.3-online)
+================================================
+The same game as v0.3, plus "Join by address" for playing from two
+different places. It installs next to the normal game, not over it.
+Both Bricks need this build.
 
 Two Bricks on the same Wi-Fi find each other and explore a crypt together,
 room by room. One carries the lantern, the other the sword.
@@ -17,13 +20,13 @@ drive them off. If someone falls, the other stands by them and holds X.
 INSTALL
 -------
 Brick Pro (stock TrimUI OS):
-  Copy the folder  stock-os/Apps/LanternBearer  into the  Apps  folder on the
-  SD card, so you have  SD card/Apps/LanternBearer/launch.sh
-  It appears in the Apps menu as "Lantern Bearer".
+  Copy the folder  stock-os/Apps/LanternBearerOnline  into the  Apps  folder on the
+  SD card, so you have  SD card/Apps/LanternBearerOnline/launch.sh
+  It appears in the Apps menu as "Lantern Bearer Online".
 
 Original Brick (Knulli):
   Copy everything inside  knulli/ports  into  roms/ports  on the Brick
-  (LanternBearer.sh and the lanternbearer folder). Refresh the game list.
+  (LanternBearerOnline.sh and the lanternbearer-online folder). Refresh the game list.
 
 PLAYING
 -------
@@ -48,3 +51,29 @@ IF THEY CAN'T FIND EACH OTHER
 IF A BUTTON IS WRONG
 --------------------
 Open controls.cfg. log.txt (next to the game) lists what the Brick reported.
+
+PLAYING FROM TWO DIFFERENT PLACES (one at home, one away)
+---------------------------------------------------------
+One-time setup at home:
+1. Start the game on the home Brick and choose "Host a game". The screen
+   shows this Brick's home address (like 192.168.1.23).
+2. In your router's settings:
+   a. Reserve that address for the Brick (often called "DHCP reservation"
+      or "static lease"), so it never changes.
+   b. Add a port forward: UDP port 47474 to that address.
+3. Find your home's internet address: at home, search "what is my IP" on a
+   phone or computer connected to the home Wi-Fi.
+   Check: if your router's own status page shows a different internet
+   (WAN) address than that, your provider shares addresses and port
+   forwarding won't work - tell Claude and we'll use a relay instead.
+
+Each time you play:
+1. At home: "Host a game".
+2. Away (work Wi-Fi or phone hotspot): "Join by address", enter the home
+   internet address, press A. It remembers the address for next time.
+
+Notes:
+- Test it from outside the house (e.g. the phone hotspot). Joining your own
+  home address from inside the house often doesn't work on home routers.
+- Your home's internet address can change now and then. If joining stops
+  working, look it up again.

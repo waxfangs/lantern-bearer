@@ -20,7 +20,7 @@
 #include <net/if.h>
 #include "font_data.h"
 
-#define VERSION "0.3"
+#define VERSION "0.3-online"
 #define W 512
 #define H 384
 #define TILE 32
@@ -34,7 +34,7 @@
 enum { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_A, B_B, B_X, B_Y, B_L1, B_R1, B_START, B_SELECT, B_MENU, B_COUNT };
 static const char *BNAME[B_COUNT] = { "up","down","left","right","a","b","x","y","l1","r1","start","select","menu" };
 enum { LANTERN = 0, SWORD = 1 };
-enum { M_TITLE, M_HOSTING, M_SEARCH, M_JOINING, M_PLAY };
+enum { M_TITLE, M_HOSTING, M_SEARCH, M_JOINING, M_PLAY, M_ADDR };
 
 static volatile int running = 1;
 static int held[B_COUNT], nintendo_labels = 1, raw_btn[B_COUNT];
@@ -532,15 +532,21 @@ static void net_open(void)
     fcntl(sock, F_SETFL, fcntl(sock, F_GETFL) | O_NONBLOCK);
 }
 
-static void net_send(uint32_t ip, void *buf, int n, int type)
+static int addr[4] = { 0, 0, 0, 0 }, addr_sel = 0;
+static double join_t;
+static uint16_t peer_port;   /* network order; over the internet the other side's port can differ */
+static void net_send_p(uint32_t ip, uint16_t port, void *buf, int n, int type)
 {
     if (sock < 0 || !ip) return;
     Hdr *h = (Hdr *)buf;
     h->magic = MAGIC; h->proto = PROTO; h->type = (uint8_t)type;
     struct sockaddr_in a = { 0 };
-    a.sin_family = AF_INET; a.sin_port = htons(PORT); a.sin_addr.s_addr = ip;
+    a.sin_family = AF_INET; a.sin_port = port ? port : htons(PORT); a.sin_addr.s_addr = ip;
     sendto(sock, buf, (size_t)n, 0, (struct sockaddr *)&a, sizeof(a));
 }
+
+static void net_send(uint32_t ip, void *buf, int n, int type) { net_send_p(ip, 0, buf, n, type); }
+static void peer_send(void *buf, int n, int type) { net_send_p(peer_ip, peer_port, buf, n, type); }
 
 static void send_announce(uint32_t ip)
 {
@@ -574,11 +580,11 @@ static void net_poll(void)
                 Welcome w; memset(&w, 0, sizeof(w));
                 w.your_role = (uint8_t)(1 - host_pick);
                 snprintf(w.name, sizeof(w.name), "%s", my_name);
-                net_send(ip, &w, sizeof(w), P_WELCOME);
+                net_send_p(ip, from.sin_port, &w, sizeof(w), P_WELCOME);
                 if (mode == M_HOSTING) { G.host_role = (uint8_t)host_pick; reset_game(); start_play(host_pick); say("Your partner has joined"); }
                 else if (lost || ip != peer_ip) say("Your partner is back");
-                peer_ip = ip; lost = 0; last_rx = t; in_seq = 0; peer_btn = peer_prev = 0;
-                printf("partner joined from %s\n", inet_ntoa(from.sin_addr));
+                peer_ip = ip; peer_port = from.sin_port; lost = 0; last_rx = t; in_seq = 0; peer_btn = peer_prev = 0;
+                printf("partner joined from %s:%d\n", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
             } else if (h->type == P_INPUT && ip == peer_ip && n >= (int)sizeof(Input)) {
                 Input *in = (Input *)buf;
                 last_rx = t; rx_count++;
@@ -643,7 +649,7 @@ static void net_tick(double t, uint16_t my_btn)
     if (mode == M_JOINING && t - last_hello > 0.5) {
         last_hello = t;
         Hello hl; memset(&hl, 0, sizeof(hl)); snprintf(hl.name, sizeof(hl.name), "%s", my_name);
-        net_send(peer_ip, &hl, sizeof(hl), P_HELLO);
+        peer_send(&hl, sizeof(hl), P_HELLO);
     }
     if (mode == M_PLAY) {
         if (!lost && t - last_rx > 3.0) { lost = 1; say(is_host ? "Lost your partner" : "Lost the host"); }
@@ -653,17 +659,17 @@ static void net_tick(double t, uint16_t my_btn)
             if (!lost && t - last_state >= 1.0 / 30.0) {
                 last_state = t;
                 G.seq = ++out_seq; G.echo_ms = peer_tms;
-                net_send(peer_ip, &G, sizeof(G), P_STATE);
+                peer_send(&G, sizeof(G), P_STATE);
             }
         } else {
             Input in; memset(&in, 0, sizeof(in));
             in.seq = ++out_seq; in.t_ms = now_ms(); in.btn = my_btn;
             in.sx = (int8_t)(stick_x * 127); in.sy = (int8_t)(stick_y * 127);
-            net_send(peer_ip, &in, sizeof(in), P_INPUT);
+            peer_send(&in, sizeof(in), P_INPUT);
             if (lost && t - last_hello > 1.0) {
                 last_hello = t;
                 Hello hl; memset(&hl, 0, sizeof(hl)); snprintf(hl.name, sizeof(hl.name), "%s", my_name);
-                net_send(peer_ip, &hl, sizeof(hl), P_HELLO);
+                peer_send(&hl, sizeof(hl), P_HELLO);
             }
         }
     }
@@ -1377,14 +1383,14 @@ static void draw_menu(double t)
 {
     char s[96];
     text(&F_TITLE, 512, 120, 1, AMBER, 255, "LANTERN BEARER");
-    text(&F_SMALL, 512, 196, 1, DIM, 220, "connection test  v" VERSION);
+    text(&F_SMALL, 512, 196, 1, DIM, 220, "v" VERSION);
     if (mode == M_TITLE) {
-        const char *items[2] = { "Host a game", "Join a game" };
-        for (int i = 0; i < 2; i++) {
+        const char *items[3] = { "Host a game", "Join on this Wi-Fi", "Join by address" };
+        for (int i = 0; i < 3; i++) {
             if (i == menu_sel) box(352, 300 + i * 64, 320, 50, AMBER, 40);
             text(&F_HEAD, 512, 306 + i * 64, 1, i == menu_sel ? AMBER : DIM, 255, items[i]);
         }
-        text(&F_SMALL, 512, 470, 1, DIM, 200, "One Brick hosts, the other joins. Both on the same Wi-Fi.");
+        text(&F_SMALL, 512, 520, 1, DIM, 200, "Same Wi-Fi: host and join.  Far apart: host at home, join by address.");
     } else if (mode == M_HOSTING) {
         text(&F_HEAD, 512, 280, 1, BONE, 255, "Waiting for your partner");
         for (int i = 0; i < (int)(fmod(t, 1.2) / 0.3); i++) box(488 + i * 16, 328, 8, 8, AMBER, 255);
@@ -1393,6 +1399,8 @@ static void draw_menu(double t)
         snprintf(s, sizeof(s), "This Brick: %s  (%s)", my_name, my_ip_str);
         text(&F_SMALL, 512, 440, 1, DIM, 220, s);
         text(&F_SMALL, 512, 470, 1, DIM, 180, "Left / Right to choose your role.  B to go back.");
+        snprintf(s, sizeof(s), "Online: forward UDP port %d to %s on your router", PORT, my_ip_str);
+        text(&F_SMALL, 512, 520, 1, AMBER, 200, s);
     } else if (mode == M_SEARCH) {
         text(&F_HEAD, 512, 250, 1, BONE, 255, nfound ? "Choose a game to join" : "Looking for a game...");
         for (int i = 0; i < nfound; i++) {
@@ -1406,7 +1414,23 @@ static void draw_menu(double t)
         text(&F_SMALL, 512, 668, 1, DIM, 180, "A to join.  B to go back.");
     } else if (mode == M_JOINING) {
         text(&F_HEAD, 512, 300, 1, BONE, 255, "Joining...");
-        text(&F_SMALL, 512, 360, 1, DIM, 200, "B to cancel");
+        if (peer_port && now_s() - join_t > 8) {
+            text(&F_SMALL, 512, 350, 1, AMBER, 230, "No answer yet - still trying.");
+            text(&F_SMALL, 512, 378, 1, DIM, 210, "Check the host is waiting, the address, and the port forward.");
+        }
+        text(&F_SMALL, 512, 420, 1, DIM, 200, "B to cancel");
+    } else if (mode == M_ADDR) {
+        text(&F_HEAD, 512, 250, 1, BONE, 255, "Join by address");
+        text(&F_SMALL, 512, 296, 1, DIM, 210, "Your home's internet address (search 'what is my IP' at home)");
+        for (int i = 0; i < 4; i++) {
+            int x = 512 - 2 * 120 + i * 120 + 10;
+            box(x, 340, 100, 64, i == addr_sel ? AMBER : 0x2A2621, i == addr_sel ? 70 : 200);
+            snprintf(s, sizeof(s), "%d", addr[i]);
+            text(&F_HEAD, x + 50, 352, 1, i == addr_sel ? AMBER : BONE, 255, s);
+            if (i < 3) text(&F_HEAD, x + 110, 352, 1, DIM, 255, ".");
+        }
+        text(&F_SMALL, 512, 440, 1, DIM, 210, "Left/Right pick a number.  Up/Down change it (hold to run).  L/R by 10.");
+        text(&F_SMALL, 512, 470, 1, DIM, 210, "A to join.  B to go back.");
     }
 }
 
@@ -1429,26 +1453,59 @@ static void load_config(void)
     fclose(f);
 }
 
+static void load_addr(void)
+{
+    FILE *f = fopen("address.txt", "r");
+    if (!f) return;
+    int a, b, c, d;
+    if (fscanf(f, "%d.%d.%d.%d", &a, &b, &c, &d) == 4) { addr[0] = a & 255; addr[1] = b & 255; addr[2] = c & 255; addr[3] = d & 255; }
+    fclose(f);
+}
+static void save_addr(void)
+{
+    FILE *f = fopen("address.txt", "w");
+    if (!f) return;
+    fprintf(f, "%d.%d.%d.%d\n", addr[0], addr[1], addr[2], addr[3]);
+    fclose(f);
+}
+static void addr_step(int b)
+{
+    int d = b == B_UP ? 1 : b == B_DOWN ? -1 : b == B_R1 ? 10 : b == B_L1 ? -10 : 0;
+    if (d) addr[addr_sel] = (addr[addr_sel] + d + 256) % 256;
+}
+
 static void menu_press(int b)
 {
     double t = now_s();
     if (mode == M_TITLE) {
-        if (b == B_UP || b == B_DOWN) menu_sel ^= 1;
+        if (b == B_UP) menu_sel = (menu_sel + 2) % 3;
+        else if (b == B_DOWN) menu_sel = (menu_sel + 1) % 3;
         else if (b == B_A) {
             if (!my_ip) { net_find_ip(); if (!my_ip) { say("Connect this Brick to Wi-Fi first"); return; } }
             if (menu_sel == 0) { is_host = 1; mode = M_HOSTING; last_announce = 0; }
-            else { is_host = 0; mode = M_SEARCH; nfound = 0; menu_sel = 0; last_probe = t - 10; }
+            else if (menu_sel == 1) { is_host = 0; mode = M_SEARCH; nfound = 0; menu_sel = 0; last_probe = t - 10; }
+            else { is_host = 0; mode = M_ADDR; addr_sel = 0; }
         }
+    } else if (mode == M_ADDR) {
+        if (b == B_LEFT) addr_sel = (addr_sel + 3) % 4;
+        else if (b == B_RIGHT) addr_sel = (addr_sel + 1) % 4;
+        else if (b == B_A) {
+            save_addr();
+            peer_ip = htonl(((uint32_t)addr[0] << 24) | ((uint32_t)addr[1] << 16) | ((uint32_t)addr[2] << 8) | (uint32_t)addr[3]);
+            peer_port = htons(PORT); mode = M_JOINING; last_hello = 0; in_seq = 0; join_t = t;
+        }
+        else if (b == B_B) { mode = M_TITLE; menu_sel = 2; }
+        else addr_step(b);
     } else if (mode == M_HOSTING) {
         if (b == B_LEFT || b == B_RIGHT) host_pick = 1 - host_pick;
         else if (b == B_B) { mode = M_TITLE; menu_sel = 0; }
     } else if (mode == M_SEARCH) {
         if (b == B_UP && menu_sel > 0) menu_sel--;
         else if (b == B_DOWN && menu_sel < nfound - 1) menu_sel++;
-        else if (b == B_A && nfound > 0) { peer_ip = found[menu_sel].ip; mode = M_JOINING; last_hello = 0; in_seq = 0; }
+        else if (b == B_A && nfound > 0) { peer_ip = found[menu_sel].ip; peer_port = 0; mode = M_JOINING; join_t = t; last_hello = 0; in_seq = 0; }
         else if (b == B_B) { mode = M_TITLE; menu_sel = 1; }
     } else if (mode == M_JOINING) {
-        if (b == B_B) { mode = M_SEARCH; nfound = 0; menu_sel = 0; }
+        if (b == B_B) { if (peer_port) mode = M_ADDR; else { mode = M_SEARCH; nfound = 0; menu_sel = 0; } }
     }
 }
 
@@ -1546,6 +1603,7 @@ int main(int argc, char **argv)
     audio_open();
     build_lut();
     gen_floor(7, 1);   /* a floor for the menu backdrop */
+    load_addr();
     net_open();
     net_find_ip();
     printf("this Brick: %s\n", my_ip_str);
@@ -1595,6 +1653,12 @@ int main(int argc, char **argv)
         if (dt > 0.1) dt = 0.1;
         if (toast_t > 0) toast_t -= (float)dt;
         uint16_t mine = btn_mask();
+        {   /* hold Up/Down on the address screen to run through numbers */
+            static double rep_t;
+            int hb = held[B_UP] ? B_UP : held[B_DOWN] ? B_DOWN : -1;
+            if (mode != M_ADDR || hb < 0) rep_t = t + 0.4;
+            else if (t > rep_t) { rep_t = t + 0.05; addr_step(hb); }
+        }
         net_tick(t, mine);
         if (mode == M_PLAY && !is_host && have_state && (G.seed != built_seed || G.wave != built_floor)) gen_floor(G.seed, G.wave);
 
@@ -1666,7 +1730,7 @@ int main(int argc, char **argv)
         if (spent < 1.0 / 60.0) SDL_Delay((Uint32)((1.0 / 60.0 - spent) * 1000));
     }
 
-    if (mode == M_PLAY && peer_ip) { Hdr bye; net_send(peer_ip, &bye, sizeof(bye), P_BYE); }
+    if (mode == M_PLAY && peer_ip) { Hdr bye; peer_send(&bye, sizeof(bye), P_BYE); }
     if (sock >= 0) close(sock);
     if (pad) SDL_GameControllerClose(pad);
     if (joy) SDL_JoystickClose(joy);

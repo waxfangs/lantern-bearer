@@ -1,6 +1,6 @@
 {
-    "label": "Lantern Bearer",
+    "label": "Lantern Bearer Online",
     "icon": "icon.png",
     "launch": "launch.sh",
-    "description": "Two-player co-op over Wi-Fi (connection test)"
+    "description": "Two-player co-op - online test build"
 }
