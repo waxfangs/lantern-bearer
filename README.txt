@@ -1,8 +1,14 @@
-LANTERN BEARER - first fight (v0.2)
-===================================
+LANTERN BEARER - the first floor (v0.3)
+=======================================
 
-Two Bricks on the same Wi-Fi find each other and fight waves of monsters in
-one crypt room. One carries the lantern, the other the sword.
+Two Bricks on the same Wi-Fi find each other and explore a crypt together,
+room by room. One carries the lantern, the other the sword.
+
+Every floor is a new layout of 6-9 rooms. Monsters wake when you first step
+into their room. Find the stairs and stand on them together to go deeper.
+The Lantern has a map of the rooms found so far (top right); the Sword
+doesn't. In a room without the lantern, the Sword sees almost nothing -
+follow the arrow back to the light.
 
 Hollows shamble out of the dark and raise their arms before they strike.
 Skitterers circle just outside the light, then lunge - raise the lantern to
