@@ -20,7 +20,7 @@
 #include <net/if.h>
 #include "font_data.h"
 
-#define VERSION "0.1"
+#define VERSION "0.2"
 #define W 512
 #define H 384
 #define TILE 32
@@ -28,7 +28,7 @@
 #define MH 12
 #define PORT 47474
 #define MAGIC 0x42544E4Cu
-#define PROTO 1
+#define PROTO 2
 #define RGB(c) (0xFF000000u | (uint32_t)(c))
 
 enum { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_A, B_B, B_X, B_Y, B_L1, B_R1, B_START, B_SELECT, B_MENU, B_COUNT };
@@ -72,6 +72,11 @@ static int solid_at(float x, float y)
 /* ---------------- shared game state (host owns it) ---------------- */
 
 typedef struct __attribute__((packed)) { float x, y, face, swing; } NP;
+#define MAXM 12
+enum { MT_NONE, MT_HOLLOW, MT_SKITTER };
+enum { MS_WALK, MS_WINDUP, MS_LUNGE, MS_RECOVER, MS_DYING, MS_LURK, MS_FLEE };
+typedef struct __attribute__((packed)) { float x, y, t; uint8_t type, hp, st, flash; } Mon;
+enum { PH_FIGHT, PH_REST, PH_OVER };
 typedef struct __attribute__((packed)) { uint32_t magic; uint8_t proto, type; } Hdr;
 enum { P_ANNOUNCE = 1, P_PROBE, P_HELLO, P_WELCOME, P_INPUT, P_STATE, P_BYE };
 typedef struct __attribute__((packed)) { Hdr h; char name[24]; uint8_t host_role, busy; } Announce;
@@ -79,8 +84,11 @@ typedef struct __attribute__((packed)) { Hdr h; char name[24]; } Hello;
 typedef struct __attribute__((packed)) { Hdr h; uint8_t your_role; char name[24]; } Welcome;
 typedef struct __attribute__((packed)) { Hdr h; uint32_t seq, t_ms; uint16_t btn; int8_t sx, sy; } Input;
 typedef struct __attribute__((packed)) {
-    Hdr h; uint32_t seq, echo_ms; uint8_t host_role, brazier, pad1, pad2;
+    Hdr h; uint32_t seq, echo_ms; uint8_t host_role, brazier, wave, phase;
     NP p[2]; float oil, radius, ping_x, ping_y, ping_t, call_x, call_y, call_t;
+    uint8_t hp[2], down[2], shield[2], blocks, pad;
+    float bleed[2], revive[2], inv[2], phase_t;
+    Mon m[MAXM];
 } State;
 
 static State G;            /* host: the truth; joiner: the latest copy received */
@@ -88,25 +96,49 @@ static int mode = M_TITLE, menu_sel = 0, is_host = 0, my_role = LANTERN, host_pi
 static int lost = 0;
 static NP pred, other_disp;   /* joiner: predicted self, smoothed partner */
 static int have_state = 0;
+static int prime_sound = 0;
+
+static char toast[64];
+static float toast_t;
+static void say(const char *s) { snprintf(toast, sizeof(toast), "%s", s); toast_t = 2.5f; }
+
+static int role_of(int i) { return i == 0 ? G.host_role : 1 - G.host_role; }
+static int max_hp(int i) { return role_of(i) == LANTERN ? 3 : 4; }
+static uint32_t rng = 0x12345678u;
+static float frand(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return (rng & 0xFFFFFF) / 16777216.0f; }
+
+/* host-only monster bookkeeping */
+static float m_dx[MAXM], m_dy[MAXM], m_ang[MAXM];
+static int spawn_h, spawn_s;
+static float spawn_cd;
 
 static void reset_game(void)
 {
+    uint8_t hr = G.host_role;
     memset(&G, 0, sizeof(G));
+    G.host_role = hr;
     G.p[0].x = 7.0f * TILE; G.p[0].y = 6.5f * TILE; G.p[0].face = -1.57f;
     G.p[1].x = 9.0f * TILE; G.p[1].y = 6.5f * TILE; G.p[1].face = -1.57f;
     G.oil = 1.0f; G.radius = 96.0f;
+    for (int i = 0; i < 2; i++) G.hp[i] = (uint8_t)max_hp(i);
+    G.phase = PH_REST; G.phase_t = 4.0f; G.wave = 0;
+    spawn_h = spawn_s = 0;
     pred = G.p[1]; other_disp = G.p[0];
 }
 
-static void move_p(NP *p, float dx, float dy)
+static int move_r(float *x, float *y, float dx, float dy, float R)
 {
-    const float R = 9.0f;
-    float nx = p->x + dx, ny = p->y + dy;
-    if (!solid_at(nx - R, p->y - R) && !solid_at(nx + R, p->y - R) && !solid_at(nx - R, p->y + R) && !solid_at(nx + R, p->y + R)) p->x = nx;
-    if (!solid_at(p->x - R, ny - R) && !solid_at(p->x + R, ny - R) && !solid_at(p->x - R, ny + R) && !solid_at(p->x + R, ny + R)) p->y = ny;
+    int moved = 0;
+    float nx = *x + dx, ny = *y + dy;
+    if (!solid_at(nx - R, *y - R) && !solid_at(nx + R, *y - R) && !solid_at(nx - R, *y + R) && !solid_at(nx + R, *y + R)) { *x = nx; moved |= dx != 0; }
+    if (!solid_at(*x - R, ny - R) && !solid_at(*x + R, ny - R) && !solid_at(*x - R, ny + R) && !solid_at(*x + R, ny + R)) { *y = ny; moved |= dy != 0; }
+    return moved;
 }
+/* packed structs: move a local copy, never point into them */
+#define MOVE(o, dx, dy, R) ({ float _x = (o)->x, _y = (o)->y; int _m = move_r(&_x, &_y, (dx), (dy), (R)); (o)->x = _x; (o)->y = _y; _m; })
+static void move_p(NP *p, float dx, float dy) { MOVE(p, dx, dy, 9.0f); }
 
-static void walk(NP *p, uint16_t btn, float sx, float sy, float dt)
+static void walk(NP *p, uint16_t btn, float sx, float sy, float dt, float speed)
 {
     float dx = (float)(!!(btn & (1 << B_RIGHT)) - !!(btn & (1 << B_LEFT)));
     float dy = (float)(!!(btn & (1 << B_DOWN)) - !!(btn & (1 << B_UP)));
@@ -115,12 +147,144 @@ static void walk(NP *p, uint16_t btn, float sx, float sy, float dt)
     if (len < 0.01f) return;
     if (len > 1) { dx /= len; dy /= len; }
     p->face = atan2f(dy, dx);
-    move_p(p, dx * 95.0f * dt, dy * 95.0f * dt);
+    move_p(p, dx * 95.0f * speed * dt, dy * 95.0f * speed * dt);
 }
 
-static char toast[64];
-static float toast_t;
-static void say(const char *s) { snprintf(toast, sizeof(toast), "%s", s); toast_t = 2.5f; }
+/* where the lantern's light sits */
+static void lantern_pos(NP *lan, float *x, float *y) { *x = lan->x + cosf(lan->face) * 10; *y = lan->y - 2 + sinf(lan->face) * 6; }
+
+/* a monster reaches a player; returns 1 if the shield blocked it */
+static int hurt(int i, float fx, float fy)
+{
+    if (G.down[i] || G.inv[i] > 0 || G.phase != PH_FIGHT) return 0;
+    NP *p = &G.p[i];
+    float dx = p->x - fx, dy = p->y - fy, d = sqrtf(dx * dx + dy * dy) + 0.001f;
+    if (G.shield[i] && (cosf(p->face) * -dx + sinf(p->face) * -dy) / d > 0.2f) { G.blocks++; return 1; }
+    G.hp[i]--; G.inv[i] = 1.0f;
+    move_p(p, dx / d * 10, dy / d * 10);
+    if (G.hp[i] == 0) { G.down[i] = 1; G.bleed[i] = role_of(i) == LANTERN ? 15.0f : 20.0f; G.revive[i] = 0; }
+    return 0;
+}
+
+static void knock(Mon *m, float dx, float dy, float dist)
+{
+    float d = sqrtf(dx * dx + dy * dy) + 0.001f;
+    for (int s = 0; s < 4; s++) MOVE(m, dx / d * dist / 4, dy / d * dist / 4, 8.0f);
+}
+
+static int spawn(int type)
+{
+    int k;
+    for (k = 0; k < MAXM; k++) if (!G.m[k].type) break;
+    if (k == MAXM) return 0;
+    for (int tries = 0; tries < 40; tries++) {
+        float x = (1 + (int)(frand() * 14)) * TILE + 16.0f, y = (2 + (int)(frand() * 9)) * TILE + 16.0f;
+        if (solid_at(x, y)) continue;
+        int ok = 1;
+        for (int i = 0; i < 2; i++) {
+            float dx = G.p[i].x - x, dy = G.p[i].y - y;
+            if (dx * dx + dy * dy < 175 * 175) ok = 0;
+        }
+        if (!ok && tries < 35) continue;
+        Mon *m = &G.m[k];
+        memset(m, 0, sizeof(*m));
+        m->x = x; m->y = y; m->type = (uint8_t)type;
+        m->hp = type == MT_HOLLOW ? 3 : 2;
+        m->st = type == MT_HOLLOW ? MS_WALK : MS_LURK;
+        m->t = 2.0f + frand() * 2.0f;
+        m_ang[k] = frand() * 6.283f;
+        return 1;
+    }
+    return 0;
+}
+
+static void sword_strike(int i)
+{
+    NP *p = &G.p[i];
+    float fx = cosf(p->face), fy = sinf(p->face);
+    for (int k = 0; k < MAXM; k++) {
+        Mon *m = &G.m[k];
+        if (!m->type || m->st == MS_DYING) continue;
+        float dx = m->x - p->x, dy = m->y - p->y, d = sqrtf(dx * dx + dy * dy) + 0.001f;
+        if (d > 40 || (dx * fx + dy * fy) / d < 0.15f) continue;
+        m->hp--; m->flash = 8;
+        knock(m, dx, dy, 24);
+        if (m->hp == 0) { m->st = MS_DYING; m->t = 0.6f; }
+        else if (m->type == MT_SKITTER) { m->st = MS_RECOVER; m->t = 0.6f; m_dx[k] = dx / d; m_dy[k] = dy / d; }
+        else if (m->st == MS_WINDUP) { m->st = MS_RECOVER; m->t = 0.7f; }
+    }
+}
+
+static void monsters_step(float dt)
+{
+    int li = G.host_role == LANTERN ? 0 : 1;
+    float lx, ly; lantern_pos(&G.p[li], &lx, &ly);
+    float hspeed = fminf(30.0f + G.wave * 2.0f, 46.0f);
+    for (int k = 0; k < MAXM; k++) {
+        Mon *m = &G.m[k];
+        if (!m->type) continue;
+        if (m->flash) m->flash--;
+        m->t -= dt;
+        if (m->st == MS_DYING) { if (m->t <= 0) m->type = MT_NONE; continue; }
+        int tg = -1; float best = 1e9f;
+        for (int i = 0; i < 2; i++) {
+            if (G.down[i]) continue;
+            float dx = G.p[i].x - m->x, dy = G.p[i].y - m->y, d2 = dx * dx + dy * dy;
+            if (m->type == MT_SKITTER && i == li) d2 *= 0.5f;   /* skitterers want the light-bearer */
+            if (d2 < best) { best = d2; tg = i; }
+        }
+        if (tg < 0) continue;
+        NP *p = &G.p[tg];
+        float dx = p->x - m->x, dy = p->y - m->y, d = sqrtf(dx * dx + dy * dy) + 0.001f, ux = dx / d, uy = dy / d;
+        float ldx = m->x - lx, ldy = m->y - ly, ld = sqrtf(ldx * ldx + ldy * ldy) + 0.001f;
+        if (m->type == MT_HOLLOW) {
+            if (m->st == MS_WALK) {
+                if (d > 17) {
+                    if (!MOVE(m, ux * hspeed * dt, uy * hspeed * dt, 8.0f))
+                        MOVE(m, -uy * hspeed * dt, ux * hspeed * dt, 8.0f);   /* slide round pillars */
+                } else { m->st = MS_WINDUP; m->t = 0.6f; }
+            } else if (m->st == MS_WINDUP && m->t <= 0) {
+                if (d < 27 && hurt(tg, m->x, m->y)) knock(m, -dx, -dy, 22);
+                m->st = MS_RECOVER; m->t = 0.9f;
+            } else if (m->st == MS_RECOVER && m->t <= 0) m->st = MS_WALK;
+        } else {
+            int raised = G.radius > 125 && !G.down[li];
+            if (raised && ld < G.radius + 10 && m->st != MS_LUNGE && m->st != MS_FLEE) { m->st = MS_FLEE; m->t = 1.2f; }
+            if (m->st == MS_LURK) {   /* circle just beyond the edge of the light */
+                m_ang[k] += 0.7f * dt;
+                float R = G.radius + 24;
+                float tx = lx + cosf(m_ang[k]) * R - m->x, ty = ly + sinf(m_ang[k]) * R - m->y, td = sqrtf(tx * tx + ty * ty) + 0.001f;
+                if (td > 4) MOVE(m, tx / td * 90 * dt, ty / td * 90 * dt, 7.0f);
+                if (m->t <= 0 && d < 210) { m->st = MS_WINDUP; m->t = 0.4f; }
+            } else if (m->st == MS_WINDUP) {
+                if (m->t <= 0) { m->st = MS_LUNGE; m->t = 0.45f; m_dx[k] = ux; m_dy[k] = uy; }
+            } else if (m->st == MS_LUNGE) {
+                MOVE(m, m_dx[k] * 230 * dt, m_dy[k] * 230 * dt, 7.0f);
+                for (int i = 0; i < 2; i++) {
+                    float px = G.p[i].x - m->x, py = G.p[i].y - m->y;
+                    if (!G.down[i] && px * px + py * py < 16 * 16) {
+                        hurt(i, m->x, m->y);
+                        m->st = MS_RECOVER; m->t = 0.8f; m_dx[k] = -m_dx[k]; m_dy[k] = -m_dy[k];
+                        break;
+                    }
+                }
+                if (m->st == MS_LUNGE && m->t <= 0) { m->st = MS_RECOVER; m->t = 0.6f; m_dx[k] = -m_dx[k]; m_dy[k] = -m_dy[k]; }
+            } else if (m->st == MS_RECOVER) {
+                MOVE(m, m_dx[k] * 110 * dt, m_dy[k] * 110 * dt, 7.0f);
+                if (m->t <= 0) { m->st = MS_LURK; m->t = 2.5f + frand() * 2.0f; m_ang[k] = atan2f(m->y - ly, m->x - lx); }
+            } else if (m->st == MS_FLEE) {
+                MOVE(m, ldx / ld * 140 * dt, ldy / ld * 140 * dt, 7.0f);
+                if (m->t <= 0) { m->st = MS_LURK; m->t = 2.0f + frand() * 2.0f; m_ang[k] = atan2f(m->y - ly, m->x - lx); }
+            }
+        }
+        for (int j = 0; j < MAXM; j++) {   /* don't stack up */
+            Mon *o = &G.m[j];
+            if (j == k || !o->type || o->st == MS_DYING) continue;
+            float ox = m->x - o->x, oy = m->y - o->y, o2 = ox * ox + oy * oy;
+            if (o2 < 16 * 16 && o2 > 0.01f) { float od = sqrtf(o2); MOVE(m, ox / od * 0.8f, oy / od * 0.8f, 8.0f); }
+        }
+    }
+}
 
 /* one host simulation step; btn/prev for both players */
 static void sim_step(float dt, uint16_t btn[2], uint16_t prev[2], float sx[2], float sy[2])
@@ -128,9 +292,19 @@ static void sim_step(float dt, uint16_t btn[2], uint16_t prev[2], float sx[2], f
     for (int i = 0; i < 2; i++) {
         NP *p = &G.p[i];
         uint16_t b = btn[i], pressed = b & ~prev[i];
-        int role = i == 0 ? G.host_role : 1 - G.host_role;
-        walk(p, b, sx[i], sy[i], dt);
+        int role = role_of(i), j = 1 - i;
         if (p->swing > 0) p->swing -= dt;
+        if (G.inv[i] > 0) G.inv[i] -= dt;
+        if (G.down[i]) { G.shield[i] = 0; if (G.phase == PH_FIGHT) G.bleed[i] -= dt; continue; }
+        G.shield[i] = role == SWORD && (b & (1 << B_B));
+        walk(p, b, sx[i], sy[i], dt, G.shield[i] ? 0.5f : 1.0f);
+        if (G.down[j]) {   /* revive: stand by your partner and hold X */
+            float rx = G.p[j].x - p->x, ry = G.p[j].y - p->y;
+            if ((b & (1 << B_X)) && rx * rx + ry * ry < 34 * 34) {
+                G.revive[j] += dt / 3.0f;
+                if (G.revive[j] >= 1) { G.down[j] = 0; G.hp[j] = 2; G.inv[j] = 2; G.revive[j] = 0; }
+            } else if (G.revive[j] > 0) G.revive[j] = fmaxf(0, G.revive[j] - dt);
+        }
         if (role == LANTERN) {
             int raised = !!(b & (1 << B_A)), dim = !!(b & (1 << B_R1));
             float target = G.oil <= 0 ? 34 : dim ? 52 : raised ? 150 : 96;
@@ -138,11 +312,13 @@ static void sim_step(float dt, uint16_t btn[2], uint16_t prev[2], float sx[2], f
             float drain = dim ? 0.4f : raised ? 3.0f : 1.0f;
             G.oil -= drain * dt / 240.0f;
             if (G.oil < 0) G.oil = 0;
-            if (pressed & (1 << B_Y)) {   /* ping: the nearest lurking thing, else straight ahead */
-                float best = 260 * 260; G.ping_x = p->x + cosf(p->face) * 120; G.ping_y = p->y + sinf(p->face) * 120;
-                for (int e = 0; e < 3; e++) {
-                    float ex = EYES[e][0] - p->x, ey = EYES[e][1] - p->y, d = ex * ex + ey * ey;
-                    if (d < best) { best = d; G.ping_x = EYES[e][0]; G.ping_y = EYES[e][1]; }
+            if (pressed & (1 << B_Y)) {   /* ping: the nearest monster, else straight ahead */
+                float best = 300 * 300; G.ping_x = p->x + cosf(p->face) * 120; G.ping_y = p->y + sinf(p->face) * 120;
+                for (int k = 0; k < MAXM; k++) {
+                    Mon *m = &G.m[k];
+                    if (!m->type || m->st == MS_DYING) continue;
+                    float ex = m->x - p->x, ey = m->y - p->y, d = ex * ex + ey * ey;
+                    if (d < best) { best = d; G.ping_x = m->x; G.ping_y = m->y; }
                 }
                 G.ping_t = 3.0f;
             }
@@ -154,12 +330,45 @@ static void sim_step(float dt, uint16_t btn[2], uint16_t prev[2], float sx[2], f
                 }
             }
         } else {
-            if (pressed & (1 << B_A)) p->swing = 0.28f;
+            if ((pressed & (1 << B_A)) && !G.shield[i]) { p->swing = 0.28f; sword_strike(i); }
             if (pressed & (1 << B_Y)) { G.call_x = p->x; G.call_y = p->y; G.call_t = 1.5f; }
         }
     }
+    if (G.down[G.host_role == LANTERN ? 0 : 1]) G.radius += (30 - G.radius) * fminf(1.0f, dt * 3.0f);   /* the light gutters */
     if (G.ping_t > 0) G.ping_t -= dt;
     if (G.call_t > 0) G.call_t -= dt;
+
+    if (G.phase == PH_FIGHT) {
+        monsters_step(dt);
+        int alive = 0;
+        for (int k = 0; k < MAXM; k++) if (G.m[k].type) alive++;
+        spawn_cd -= dt;
+        if ((spawn_h || spawn_s) && spawn_cd <= 0 && alive < 10) {
+            if (spawn_s && (frand() < 0.4f || !spawn_h)) { if (spawn(MT_SKITTER)) spawn_s--; }
+            else if (spawn(MT_HOLLOW)) spawn_h--;
+            spawn_cd = 1.6f;
+        }
+        if (!spawn_h && !spawn_s && alive == 0) {
+            G.phase = PH_REST; G.phase_t = 7.0f;
+            for (int i = 0; i < 2; i++) {   /* a breather: everyone back on their feet, a little healed */
+                if (G.down[i]) { G.down[i] = 0; G.hp[i] = 1; }
+                else if (G.hp[i] < max_hp(i)) G.hp[i]++;
+            }
+        }
+        int over = G.down[0] && G.down[1];
+        for (int i = 0; i < 2; i++) if (G.down[i] && G.bleed[i] <= 0) over = 1;
+        if (over) { G.phase = PH_OVER; G.phase_t = 6.0f; memset(G.m, 0, sizeof(G.m)); }
+    } else {
+        G.phase_t -= dt;
+        if (G.phase_t <= 0) {
+            if (G.phase == PH_OVER) { reset_game(); G.phase_t = 3.0f; }
+            else {
+                G.phase = PH_FIGHT; G.wave++;
+                spawn_h = 2 + G.wave; spawn_s = G.wave >= 2 ? G.wave / 2 : 0;
+                spawn_cd = 0.5f;
+            }
+        }
+    }
 }
 
 /* ---------------- network ---------------- */
@@ -234,7 +443,7 @@ static void send_announce(uint32_t ip)
 
 static void start_play(int role)
 {
-    my_role = role; mode = M_PLAY; lost = 0; last_rx = now_s(); have_state = 0;
+    my_role = role; mode = M_PLAY; lost = 0; last_rx = now_s(); have_state = 0; prime_sound = 1;
     say(role == LANTERN ? "You carry the lantern" : "You carry the sword");
 }
 
@@ -257,7 +466,7 @@ static void net_poll(void)
                 w.your_role = (uint8_t)(1 - host_pick);
                 snprintf(w.name, sizeof(w.name), "%s", my_name);
                 net_send(ip, &w, sizeof(w), P_WELCOME);
-                if (mode == M_HOSTING) { reset_game(); G.host_role = (uint8_t)host_pick; start_play(host_pick); say("Your partner has joined"); }
+                if (mode == M_HOSTING) { G.host_role = (uint8_t)host_pick; reset_game(); start_play(host_pick); say("Your partner has joined"); }
                 else if (lost || ip != peer_ip) say("Your partner is back");
                 peer_ip = ip; lost = 0; last_rx = t; in_seq = 0; peer_btn = peer_prev = 0;
                 printf("partner joined from %s\n", inet_ntoa(from.sin_addr));
@@ -493,17 +702,47 @@ static void build_room(void)
     }
 }
 
-static void draw_player(NP *p, int role, int me, double t)
+static void arc(uint32_t *d, float cx, float cy, float r, float th, float frac, uint32_t c)
+{
+    for (int y = (int)(cy - r - th - 1); y <= (int)(cy + r + th + 1); y++) {
+        if (y < 0 || y >= H) continue;
+        for (int x = (int)(cx - r - th - 1); x <= (int)(cx + r + th + 1); x++) {
+            if (x < 0 || x >= W) continue;
+            float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+            if (fabsf(sqrtf(dx * dx + dy * dy) - r) > th) continue;
+            float a = atan2f(dx, -dy); if (a < 0) a += 6.2832f;
+            if (a <= frac * 6.2832f) d[y * W + x] = RGB(c);
+        }
+    }
+}
+
+static void draw_player(NP *p, int role, int me, double t, int i)
 {
     float x = p->x, y = p->y, fx = cosf(p->face), fy = sinf(p->face);
     uint32_t edge = me ? 0xE9E1CF : 0xB9AF9C;
+    if (G.down[i]) {
+        ellipse(fb, x, y + 8, 15, 5, 0x000000, 150);
+        if (role == LANTERN) {
+            ellipse(fb, x, y + 4, 14, 6, edge, 256); ellipse(fb, x, y + 4, 13, 5, 0x3A3530, 256);
+            disc(fb, x - 12, y + 2, 5.5f, 0x3A3530, 256);
+            rect(fb, (int)x + 14, (int)y + 2, 6, 7, 0x6A5230);
+            disc(fb, x + 17, y + 5, 1.6f + 0.6f * sinf((float)t * 23), 0xFFD98A, 256);
+        } else {
+            ellipse(fb, x, y + 4, 13, 6, edge, 256); ellipse(fb, x, y + 4, 12, 5, 0x5B5F66, 256);
+            disc(fb, x - 12, y + 3, 6, 0x6B7078, 256);
+            line(fb, x + 4, y + 11, x + 24, y + 9, 1.0f, 0xC9BFA9);
+        }
+        if (G.revive[i] > 0) arc(fb, x, y - 4, 20, 1.6f, G.revive[i], 0xE9E1CF);
+        return;
+    }
+    if (G.inv[i] > 0 && fmod(t, 0.16) < 0.08) return;   /* just hit: flicker */
     ellipse(fb, x, y + 12, 12, 4, 0x000000, 150);
     if (role == LANTERN) {
         tri(fb, x - 13, y + 13, x + 13, y + 13, x, y - 17, edge);
         tri(fb, x - 11, y + 12, x + 11, y + 12, x, y - 15, 0x3A3530);
         disc(fb, x, y - 9, 7, edge, 256); disc(fb, x, y - 9, 6, 0x3A3530, 256);
         disc(fb, x + fx * 2, y - 8 + fy * 2, 3.5f, 0x0E0D0C, 256);
-        float lx = x + fx * 13 + (fy != 0 ? 0 : 0), ly = y - 2 + fy * 9;
+        float lx = x + fx * 13, ly = y - 2 + fy * 9;
         line(fb, x + fx * 6, y, lx, ly - 4, 0.8f, 0xC9BFA9);
         float fl = 0.8f + 0.2f * sinf((float)t * 17.0f);
         rect(fb, (int)lx - 3, (int)ly - 4, 7, 8, 0x6A5230);
@@ -513,6 +752,12 @@ static void draw_player(NP *p, int role, int me, double t)
         rect(fb, (int)x - 7, (int)y - 5, 14, 16, 0x5B5F66);
         disc(fb, x, y - 11, 7.5f, edge, 256); disc(fb, x, y - 11, 6.5f, 0x6B7078, 256);
         rect(fb, (int)(x - 4 + fx * 2), (int)(y - 12 + fy), 8, 2, 0x0E0D0C);
+        if (G.shield[i]) {   /* shield raised in front */
+            disc(fb, x + fx * 11, y + 1 + fy * 7, 8.5f, edge, 256);
+            disc(fb, x + fx * 11, y + 1 + fy * 7, 7.5f, 0x4A4E55, 256);
+            disc(fb, x + fx * 11, y + 1 + fy * 7, 2.0f, 0xC9BFA9, 256);
+            return;
+        }
         disc(fb, x - fx * 9 - fy * 6, y + 2 - fy * 4, 6, edge, 256);
         disc(fb, x - fx * 9 - fy * 6, y + 2 - fy * 4, 5, 0x4A4E55, 256);
         float a = p->face;
@@ -521,6 +766,49 @@ static void draw_player(NP *p, int role, int me, double t)
         line(fb, hx, hy, hx + cosf(a) * 20, hy + sinf(a) * 20, 1.2f, 0xE9E1CF);
         line(fb, hx - sinf(a) * 4, hy + cosf(a) * 4, hx + sinf(a) * 4, hy - cosf(a) * 4, 1.0f, 0x8A6A3A);
         if (p->swing > 0) ring(fb, x, y, 30, 1.2f, 0xE9E1CF, (int)(p->swing / 0.28f * 160), 0);
+    }
+}
+
+static Mon mview[MAXM];   /* what to draw: the host's monsters, smoothed on the joining Brick */
+
+static void mon_eyes(Mon *m, float *ex, float *ey, float *gap, double t, int k)
+{
+    if (m->type == MT_HOLLOW) { *ex = m->x; *ey = m->y - 12 + sinf((float)t * 3 + k) * 1.5f; *gap = 3.0f; }
+    else { *ex = m->x; *ey = m->y - 3; *gap = 2.5f; }
+}
+
+static void draw_mon(Mon *m, double t, int k)
+{
+    float x = m->x, y = m->y;
+    int dying = m->st == MS_DYING;
+    float sink = dying ? (0.6f - m->t) * 18 : 0;
+    uint32_t body = m->flash ? 0xE9E1CF : m->type == MT_HOLLOW ? 0x3E4A47 : 0x2F3A38;
+    uint32_t rim = 0x141817;
+    if (dying) body = mix(body, 0x0E0D0C, (int)((0.6f - m->t) / 0.6f * 256));
+    ellipse(fb, x, y + 11, 11, 4, 0x000000, 140);
+    if (m->type == MT_HOLLOW) {
+        float bob = sinf((float)t * 3 + k) * 1.5f;
+        int up = m->st == MS_WINDUP;
+        ellipse(fb, x, y + 2 + sink, 10, 13 - sink * 0.5f, rim, 256);
+        ellipse(fb, x, y + 2 + sink, 9, 12 - sink * 0.5f, body, 256);
+        if (!dying) {
+            disc(fb, x, y - 11 + bob, 7.5f, rim, 256); disc(fb, x, y - 11 + bob, 6.5f, body, 256);
+            for (int s = -1; s <= 1; s += 2) {
+                if (up) line(fb, x + s * 8, y - 4, x + s * 13, y - 19, 1.4f, body);
+                else line(fb, x + s * 8, y - 2, x + s * 11, y + 10 + bob, 1.4f, body);
+            }
+            disc(fb, x - 3, y - 12 + bob, 1.4f, 0x9FF0DA, 256); disc(fb, x + 3, y - 12 + bob, 1.4f, 0x9FF0DA, 256);
+        }
+    } else {
+        float st = m->st == MS_LUNGE ? 1.3f : m->st == MS_WINDUP ? 0.8f : 1.0f;
+        for (int l = 0; l < 3; l++) for (int s = -1; s <= 1; s += 2) {
+            float ph = sinf((float)t * 18 + l * 2.1f + s) * 3;
+            float lx0 = x + s * 6, ly0 = y - 2 + l * 4;
+            line(fb, lx0, ly0, lx0 + s * (11 + ph), ly0 + (l - 1) * 7 + 4, 0.9f, body);
+        }
+        ellipse(fb, x, y + sink, 12 * st, 8 / st, rim, 256);
+        ellipse(fb, x, y + sink, 11 * st, 7 / st, body, 256);
+        if (!dying) { disc(fb, x - 2.5f, y - 3, 1.3f, 0x9FF0DA, 256); disc(fb, x + 2.5f, y - 3, 1.3f, 0x9FF0DA, 256); }
     }
 }
 
@@ -565,7 +853,16 @@ static void light_pass(float lx, float ly, float lr, int braz, int amb, double t
     }
 }
 
-static void draw_world(double t, NP *pa, NP *pb, int view_role, int my_index)
+static void arrow(float fromx, float fromy, float tox, float toy, float dist, uint32_t c)
+{
+    float dx = tox - fromx, dy = toy - fromy, d = sqrtf(dx * dx + dy * dy);
+    if (d < dist + 10) return;
+    dx /= d; dy /= d;
+    float ax = fromx + dx * dist, ay = fromy + dy * dist;
+    tri(fb, ax + dx * 12, ay + dy * 12, ax - dy * 8, ay + dx * 8, ax + dy * 8, ay - dx * 8, c);
+}
+
+static void draw_world(double t, NP *pa, NP *pb, int view_role, int my_index, int menu)
 {
     memcpy(fb, bg, sizeof(fb));
     if (G.brazier) {   /* flame */
@@ -576,43 +873,59 @@ static void draw_world(double t, NP *pa, NP *pb, int view_role, int my_index)
     }
     NP *pl[2] = { pa, pb };
     int lantern_idx = G.host_role == LANTERN ? 0 : 1;
-    int order0 = pa->y <= pb->y ? 0 : 1;
-    for (int k = 0; k < 2; k++) {
-        int i = k == 0 ? order0 : 1 - order0;
-        draw_player(pl[i], i == lantern_idx ? LANTERN : SWORD, i == my_index, t);
+    /* draw everything back to front */
+    int ord[2 + MAXM], n = 0;
+    float ys[2 + MAXM];
+    for (int i = 0; i < 2; i++) { ord[n] = i; ys[n++] = pl[i]->y + (G.down[i] ? -6 : 0); }
+    if (!menu) for (int k = 0; k < MAXM; k++) if (mview[k].type) { ord[n] = 2 + k; ys[n++] = mview[k].y; }
+    for (int a = 1; a < n; a++) for (int b = a; b > 0 && ys[b] < ys[b - 1]; b--) {
+        float ty = ys[b]; ys[b] = ys[b - 1]; ys[b - 1] = ty;
+        int to = ord[b]; ord[b] = ord[b - 1]; ord[b - 1] = to;
+    }
+    for (int q = 0; q < n; q++) {
+        int i = ord[q];
+        if (i < 2) draw_player(pl[i], i == lantern_idx ? LANTERN : SWORD, i == my_index, t, i);
+        else draw_mon(&mview[i - 2], t, i - 2);
     }
     NP *lan = pl[lantern_idx];
     float flick = 1.0f + 0.025f * sinf((float)t * 13.0f) + 0.015f * sinf((float)t * 31.0f);
-    float lx = lan->x + cosf(lan->face) * 10, ly = lan->y - 2 + sinf(lan->face) * 6;
+    float lx, ly; lantern_pos(lan, &lx, &ly);
+    if (G.down[lantern_idx]) { lx = lan->x + 17; ly = lan->y + 5; }
     light_pass(lx, ly, G.radius * flick, G.brazier, view_role == LANTERN ? 30 : 0, t);
 
-    if (view_role == LANTERN) {   /* eyes only the lantern can see */
-        for (int e = 0; e < 3; e++) {
-            double ph = fmod(t * 0.37 + e * 1.7, 5.0);
-            if (ph < 0.15) continue;   /* blink */
-            float ex = EYES[e][0] + 5 * sinf((float)t * 0.4f + e), ey = EYES[e][1] + 3 * sinf((float)t * 0.3f + e * 2);
+    if (view_role == LANTERN) {   /* eyes in the dark that only the lantern sees */
+        if (menu) {
+            for (int e = 0; e < 3; e++) {
+                if (fmod(t * 0.37 + e * 1.7, 5.0) < 0.15) continue;
+                float ex = EYES[e][0] + 5 * sinf((float)t * 0.4f + e), ey = EYES[e][1] + 3 * sinf((float)t * 0.3f + e * 2);
+                for (int s = -1; s <= 1; s += 2) { disc(fb, ex + s * 6, ey, 4.5f, 0x9FF0DA, 60); disc(fb, ex + s * 6, ey, 2.0f, 0x9FF0DA, 256); }
+            }
+        } else for (int k = 0; k < MAXM; k++) {
+            Mon *m = &mview[k];
+            if (!m->type || m->st == MS_DYING) continue;
+            float ex, ey, gap; mon_eyes(m, &ex, &ey, &gap, t, k);
+            int hot = m->st == MS_WINDUP || m->st == MS_LUNGE;
             for (int s = -1; s <= 1; s += 2) {
-                disc(fb, ex + s * 6, ey, 4.5f, 0x9FF0DA, 60);
-                disc(fb, ex + s * 6, ey, 2.0f, 0x9FF0DA, 256);
+                disc(fb, ex + s * gap, ey, hot ? 5.5f : 4.0f, hot ? 0xD8FFF4 : 0x9FF0DA, hot ? 90 : 55);
+                disc(fb, ex + s * gap, ey, 1.6f, hot ? 0xFFFFFF : 0x9FF0DA, 256);
             }
         }
     }
+    if (menu) return;
+    NP *me = pl[my_index];
     if (G.ping_t > 0) {
         int a = G.ping_t > 0.6f ? 220 : (int)(G.ping_t / 0.6f * 220);
         if (view_role == LANTERN) ring(fb, G.ping_x, G.ping_y, 26 + 4 * sinf((float)t * 8), 1.5f, 0x9FF0DA, a, 1);
-        else {
-            NP *me = pl[my_index];
-            float dx = G.ping_x - me->x, dy = G.ping_y - me->y, d = sqrtf(dx * dx + dy * dy);
-            if (d > 1) {
-                dx /= d; dy /= d;
-                float ax = me->x + dx * 50, ay = me->y + dy * 50;
-                tri(fb, ax + dx * 12, ay + dy * 12, ax - dy * 8, ay + dx * 8, ax + dy * 8, ay - dx * 8, 0x9FF0DA);
-            }
-        }
+        else arrow(me->x, me->y, G.ping_x, G.ping_y, 50, 0x9FF0DA);
     }
     if (G.call_t > 0) {
         float k = 1.5f - G.call_t;
         ring(fb, G.call_x, G.call_y, 14 + k * 40, 1.5f, 0xE9E1CF, (int)(G.call_t / 1.5f * 220), 0);
+    }
+    int pi = 1 - my_index;   /* partner down: show the way to them */
+    if (G.down[pi] && !G.down[my_index]) {
+        if (fmod(t, 0.8) < 0.55) arrow(me->x, me->y, pl[pi]->x, pl[pi]->y, 40, 0xE8A64A);
+        ring(fb, pl[pi]->x, pl[pi]->y - 4, 20, 1.0f, 0xE8A64A, 120 + (int)(80 * sinf((float)t * 6)), 1);
     }
 }
 
@@ -665,37 +978,203 @@ static void box(int x, int y, int w, int h, uint32_t c, int a)
 #define DIM 0xB9AF9C
 #define TEAL 0x9FF0DA
 
+static void pips(int x, int y, int n, int max, int sz, uint32_t c)
+{
+    for (int i = 0; i < max; i++) {
+        box(x + i * (sz + 8), y, sz, sz, i < n ? c : 0x3A342E, i < n ? 235 : 200);
+        if (i < n) box(x + i * (sz + 8) + sz / 4, y + sz / 4, sz / 2, sz / 2, 0x0E0D0C, 90);
+    }
+}
+
 static void draw_hud(double t, int my_index)
 {
-    int lantern = my_role == LANTERN;
+    int lantern = my_role == LANTERN, pi = 1 - my_index;
+    char s[96];
     text(&F_HEAD, 28, 18, 0, lantern ? AMBER : BONE, 255, lantern ? "THE LANTERN" : "THE SWORD");
+    pips(28, 62, G.hp[my_index], max_hp(my_index), 20, lantern ? AMBER : BONE);
     if (lantern) {
-        text(&F_SMALL, 28, 62, 0, AMBER, 230, "OIL");
-        box(72, 64, 204, 18, 0x2A2621, 230);
-        box(74, 66, (int)(200 * G.oil), 14, G.oil < 0.25f && fmod(t, 0.6) < 0.3 ? 0x8A4A2A : AMBER, 255);
-    } else {
-        for (int i = 0; i < 4; i++) box(28 + i * 30, 64, 22, 22, BONE, 230);
+        text(&F_SMALL, 28, 94, 0, AMBER, 230, "OIL");
+        box(72, 96, 204, 16, 0x2A2621, 230);
+        box(74, 98, (int)(200 * G.oil), 12, G.oil < 0.25f && fmod(t, 0.6) < 0.3 ? 0x8A4A2A : AMBER, 255);
     }
-    char s[64];
+    text(&F_SMALL, 28, lantern ? 122 : 94, 0, DIM, 200, lantern ? "SWORD" : "LANTERN");
+    pips(lantern ? 112 : 128, lantern ? 126 : 98, G.hp[pi], max_hp(pi), 12, DIM);
+
+    if (G.phase == PH_FIGHT) { snprintf(s, sizeof(s), "WAVE %d", G.wave); text(&F_HEAD, 512, 18, 1, BONE, 230, s); }
+    else if (G.phase == PH_REST) {
+        text(&F_HEAD, 512, 18, 1, BONE, 230, G.wave == 0 ? "SOMETHING STIRS..." : "THE DARK GOES QUIET");
+        snprintf(s, sizeof(s), "wave %d in %d", G.wave + 1, (int)G.phase_t + 1);
+        text(&F_SMALL, 512, 56, 1, DIM, 220, s);
+    }
+
     if (lost) snprintf(s, sizeof(s), "NO SIGNAL");
     else if (is_host) snprintf(s, sizeof(s), "HOST  %d/s", rx_rate);
     else snprintf(s, sizeof(s), "LINK %u ms  %d/s", rtt_ms, rx_rate);
     text(&F_SMALL, 996, 24, 2, lost ? 0xD07050 : DIM, 230, s);
     text(&F_SMALL, 996, 48, 2, DIM, 160, my_ip_str);
 
-    if (!lantern && G.ping_t > 0) text(&F_UI, 512, 640, 1, TEAL, 255, "DANGER - FOLLOW THE ARROW");
-    if (lantern && G.call_t > 0) text(&F_UI, 512, 640, 1, BONE, 255, "THE SWORD CALLS FOR LIGHT");
+    if (G.phase == PH_OVER) {
+        box(212, 280, 600, 170, 0x000000, 210);
+        text(&F_HEAD, 512, 300, 1, 0xD07050, 255, "THE DARK TAKES YOU");
+        snprintf(s, sizeof(s), "You held out until wave %d", G.wave);
+        text(&F_UI, 512, 352, 1, BONE, 255, s);
+        text(&F_SMALL, 512, 398, 1, DIM, 220, "A new descent begins...");
+    } else if (G.down[my_index]) {
+        box(232, 270, 560, 150, 0x000000, 190);
+        text(&F_HEAD, 512, 288, 1, 0xD07050, 255, "YOU HAVE FALLEN");
+        text(&F_SMALL, 512, 334, 1, BONE, 230, G.down[pi] ? "Both of you are down..." : "Your partner can lift you: they stand by you and hold X");
+        box(362, 376, 300, 14, 0x2A2621, 230);
+        float tot = lantern ? 15.0f : 20.0f;
+        box(364, 378, (int)(296 * fmaxf(0, G.bleed[my_index]) / tot), 10, 0xD07050, 255);
+    } else if (G.down[pi]) {
+        text(&F_UI, 512, 600, 1, AMBER, (int)(200 + 55 * sinf((float)t * 6)), lantern
+             ? "THE SWORD HAS FALLEN - go to them and hold X"
+             : "THE LANTERN HAS FALLEN - go to them and hold X");
+    } else if (!lantern && G.ping_t > 0) text(&F_UI, 512, 640, 1, TEAL, 255, "DANGER - FOLLOW THE ARROW");
+    else if (lantern && G.call_t > 0) text(&F_UI, 512, 640, 1, BONE, 255, "THE SWORD CALLS FOR LIGHT");
 
     box(0, 722, 1024, 46, 0x000000, 170);
     text(&F_SMALL, 512, 734, 1, DIM, 230, lantern
-        ? "A raise lantern    R dim    Y ping danger    X light / refill at brazier    Select+Start quit"
-        : "A strike    Y call for light    stay in the light    Select+Start quit");
+        ? "A raise lantern   R dim   Y ping danger   X brazier / revive   Select+Start quit"
+        : "A strike   B shield   Y call for light   X revive   Select+Start quit");
     if (lost) {
         box(262, 330, 500, 100, 0x000000, 200);
         text(&F_UI, 512, 352, 1, BONE, 255, is_host ? "Waiting for your partner..." : "Reconnecting to the host...");
         text(&F_SMALL, 512, 392, 1, DIM, 220, "Make sure both Bricks are on the same Wi-Fi");
     }
-    (void)my_index;
+}
+
+/* ---------------- sound (made by the game, no audio files) ---------------- */
+
+enum { WV_SINE, WV_SQUARE, WV_NOISE };
+typedef struct { int on, wave; float t, dur, f0, f1, vol, ph, lp, cut; uint32_t r; } Voice;
+static Voice vox[16];
+static SDL_AudioDeviceID adev;
+static float amb_ph1, amb_ph2, amb_lp, amb_lfo;
+#define SR 22050
+
+static void audio_cb(void *ud, Uint8 *stream, int len)
+{
+    (void)ud;
+    int16_t *out = (int16_t *)stream;
+    int n = len / 2;
+    for (int s = 0; s < n; s++) {
+        float mixv = 0;
+        /* the room's low hum */
+        amb_ph1 += 55.0f / SR; amb_ph2 += 82.4f / SR; amb_lfo += 0.07f / SR;
+        if (amb_ph1 > 1) amb_ph1 -= 1;
+        if (amb_ph2 > 1) amb_ph2 -= 1;
+        if (amb_lfo > 1) amb_lfo -= 1;
+        static uint32_t ar = 99;
+        ar ^= ar << 13; ar ^= ar >> 17; ar ^= ar << 5;
+        amb_lp += (((int)(ar & 0xFFFF) - 32768) / 32768.0f - amb_lp) * 0.01f;
+        float sw = 0.6f + 0.4f * sinf(amb_lfo * 6.2832f);
+        mixv += (sinf(amb_ph1 * 6.2832f) * 0.035f + sinf(amb_ph2 * 6.2832f) * 0.02f) * sw + amb_lp * 0.18f;
+        for (int v = 0; v < 16; v++) {
+            Voice *o = &vox[v];
+            if (!o->on) continue;
+            float u = o->t / o->dur;
+            if (u >= 1) { o->on = 0; continue; }
+            float f = o->f0 * powf(o->f1 / o->f0, u);
+            float env = (o->t < 0.006f ? o->t / 0.006f : 1.0f) * (1 - u) * (1 - u);
+            float x;
+            o->ph += f / SR; if (o->ph > 1) o->ph -= 1;
+            if (o->wave == WV_SINE) x = sinf(o->ph * 6.2832f);
+            else if (o->wave == WV_SQUARE) x = (o->ph < 0.5f ? 0.6f : -0.6f);
+            else {
+                o->r ^= o->r << 13; o->r ^= o->r >> 17; o->r ^= o->r << 5;
+                float nz = ((int)(o->r & 0xFFFF) - 32768) / 32768.0f;
+                float c = fminf(1.0f, f / SR * 6.2832f);
+                o->lp += (nz - o->lp) * c;
+                x = o->lp * 1.6f;
+            }
+            mixv += x * env * o->vol;
+            o->t += 1.0f / SR;
+        }
+        mixv = mixv > 1 ? 1 : mixv < -1 ? -1 : mixv;
+        out[s] = (int16_t)(mixv * 26000);
+    }
+}
+
+static void tone(int wave, float f0, float f1, float dur, float vol)
+{
+    if (!adev || vol <= 0.01f) return;
+    SDL_LockAudioDevice(adev);
+    int best = 0;
+    for (int v = 0; v < 16; v++) { if (!vox[v].on) { best = v; break; } if (vox[v].t / vox[v].dur > vox[best].t / vox[best].dur) best = v; }
+    Voice *o = &vox[best];
+    memset(o, 0, sizeof(*o));
+    o->on = 1; o->wave = wave; o->f0 = f0; o->f1 = f1; o->dur = dur; o->vol = vol; o->r = 0x9E3779B9u ^ (uint32_t)(f0 * 977);
+    SDL_UnlockAudioDevice(adev);
+}
+
+static void audio_open(void)
+{
+    SDL_AudioSpec want, have;
+    memset(&want, 0, sizeof(want));
+    want.freq = SR; want.format = AUDIO_S16SYS; want.channels = 1; want.samples = 512; want.callback = audio_cb;
+    adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (!adev) { printf("no audio: %s\n", SDL_GetError()); return; }
+    SDL_PauseAudioDevice(adev, 0);
+}
+
+enum { S_SWOOSH, S_HIT, S_HURT, S_STING, S_BLOCK, S_DEATH, S_WAVE, S_REVIVE, S_DOWN, S_PING, S_CALL, S_LIGHT, S_OVER };
+static void sfx(int s, float v)
+{
+    switch (s) {
+    case S_SWOOSH: tone(WV_NOISE, 2400, 500, 0.18f, 0.35f * v); break;
+    case S_HIT: tone(WV_SINE, 170, 55, 0.16f, 0.7f * v); tone(WV_NOISE, 1800, 300, 0.07f, 0.4f * v); break;
+    case S_HURT: tone(WV_SINE, 120, 45, 0.32f, 0.8f * v); tone(WV_SQUARE, 210, 100, 0.14f, 0.18f * v); break;
+    case S_STING: tone(WV_SINE, 740, 700, 0.55f, 0.16f * v); tone(WV_SINE, 784, 760, 0.55f, 0.14f * v); tone(WV_NOISE, 5000, 3000, 0.08f, 0.12f * v); break;
+    case S_BLOCK: tone(WV_SQUARE, 980, 760, 0.09f, 0.25f * v); tone(WV_NOISE, 4000, 1200, 0.06f, 0.3f * v); break;
+    case S_DEATH: tone(WV_NOISE, 900, 80, 0.6f, 0.35f * v); tone(WV_SINE, 160, 40, 0.5f, 0.3f * v); break;
+    case S_WAVE: tone(WV_SINE, 75, 38, 0.7f, 0.9f * v); tone(WV_NOISE, 300, 60, 0.4f, 0.3f * v); break;
+    case S_REVIVE: tone(WV_SINE, 523, 784, 0.6f, 0.3f * v); tone(WV_SINE, 659, 988, 0.6f, 0.2f * v); break;
+    case S_DOWN: tone(WV_SINE, 330, 70, 1.1f, 0.5f * v); tone(WV_NOISE, 600, 100, 0.6f, 0.2f * v); break;
+    case S_PING: tone(WV_SINE, 1320, 1320, 0.3f, 0.25f * v); tone(WV_SINE, 1980, 1980, 0.2f, 0.1f * v); break;
+    case S_CALL: tone(WV_SINE, 440, 660, 0.35f, 0.3f * v); break;
+    case S_LIGHT: tone(WV_NOISE, 500, 200, 0.7f, 0.4f * v); break;
+    case S_OVER: tone(WV_SINE, 110, 36, 2.2f, 0.7f * v); tone(WV_SINE, 116, 38, 2.2f, 0.5f * v); break;
+    }
+}
+
+/* sounds come from changes in the shared state, so both Bricks hear the same thing */
+static State PG;
+static double next_drip = 3;
+static void sound_events(double t, int my_index, NP *me_pos)
+{
+    if (!have_state && !is_host) return;
+    if (prime_sound) { PG = G; prime_sound = 0; return; }
+    for (int k = 0; k < MAXM; k++) {
+        Mon *a = &PG.m[k], *b = &G.m[k];
+        if (!b->type) continue;
+        float dx = b->x - me_pos->x, dy = b->y - me_pos->y;
+        float v = fmaxf(0.25f, 1.0f - sqrtf(dx * dx + dy * dy) / 400.0f);
+        if (a->type == b->type) {
+            if (b->hp < a->hp) sfx(b->st == MS_DYING ? S_DEATH : S_HIT, v);
+            if (b->st != a->st && (b->st == MS_WINDUP)) sfx(S_STING, v);
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        float v = i == my_index ? 1.0f : 0.6f;
+        if (G.hp[i] < PG.hp[i] && G.phase == PH_FIGHT) sfx(S_HURT, v);
+        if (G.down[i] && !PG.down[i]) sfx(S_DOWN, v);
+        if (!G.down[i] && PG.down[i] && G.phase == PH_FIGHT) sfx(S_REVIVE, 1);
+        int mine = !is_host && i == my_index;   /* the joining Brick plays its own swing at once */
+        if (!mine && G.p[i].swing > 0.2f && PG.p[i].swing <= 0.2f) sfx(S_SWOOSH, v);
+    }
+    if (G.blocks != PG.blocks) sfx(S_BLOCK, 1);
+    if (G.wave != PG.wave && G.phase == PH_FIGHT) sfx(S_WAVE, 1);
+    if (G.phase == PH_OVER && PG.phase != PH_OVER) sfx(S_OVER, 1);
+    if (G.ping_t > PG.ping_t + 0.5f) sfx(S_PING, 1);
+    if (G.call_t > PG.call_t + 0.5f) sfx(S_CALL, 1);
+    if (G.brazier && !PG.brazier) sfx(S_LIGHT, 1);
+    if (t > next_drip) {   /* the crypt drips and creaks */
+        next_drip = t + 3 + frand() * 6;
+        if (frand() < 0.7f) tone(WV_SINE, 1500 + frand() * 600, 900, 0.09f, 0.12f);
+        else tone(WV_SQUARE, 95, 70, 0.8f, 0.05f);
+    }
+    PG = G;
 }
 
 static void draw_toast(void)
@@ -845,7 +1324,8 @@ int main(int argc, char **argv)
     printf("Lantern Bearer v%s (connection test)\n", VERSION);
     load_config();
 
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0) {
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK | SDL_INIT_AUDIO) != 0 &&
+        SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0) {
         printf("SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
@@ -876,6 +1356,7 @@ int main(int argc, char **argv)
         if (!pad && !joy) { if (SDL_IsGameController(i)) pad = SDL_GameControllerOpen(i); else joy = SDL_JoystickOpen(i); }
     }
 
+    audio_open();
     build_lut();
     build_room();
     reset_game();
@@ -940,8 +1421,9 @@ int main(int argc, char **argv)
                     sim_step(1.0f / 60.0f, btn, prev, sx, sy);
                     prev[0] = mine; prev[1] = peer_btn;
                 } else if (have_state) {
-                    walk(&pred, mine, stick_x, stick_y, 1.0f / 60.0f);   /* feel your own steps at once */
-                    if ((mine & ~prev_mine & (1 << B_A)) && my_role == SWORD) pred.swing = 0.28f;
+                    int shield = my_role == SWORD && (mine & (1 << B_B));
+                    if (!G.down[1]) walk(&pred, mine, stick_x, stick_y, 1.0f / 60.0f, shield ? 0.5f : 1.0f);   /* feel your own steps at once */
+                    if ((mine & ~prev_mine & (1 << B_A)) && my_role == SWORD && !shield && !G.down[1]) { pred.swing = 0.28f; sfx(S_SWOOSH, 1); }
                     if (pred.swing > 0) pred.swing -= 1.0f / 60.0f;
                     prev_mine = mine;
                 }
@@ -957,7 +1439,18 @@ int main(int argc, char **argv)
                 a = other_disp; b = pred;
                 if (my_role == SWORD && G.p[1].swing > pred.swing) b.swing = G.p[1].swing;
             }
-            draw_world(t, &a, &b, my_role, my_index);
+            for (int k = 0; k < MAXM; k++) {   /* monsters: exact on the host, smoothed on the joining Brick */
+                Mon *src = &G.m[k], *dst = &mview[k];
+                float ex = src->x - dst->x, ey = src->y - dst->y;
+                if (is_host || dst->type != src->type || ex * ex + ey * ey > 60 * 60) *dst = *src;
+                else {
+                    float k2 = fminf(1.0f, (float)dt * 15.0f);
+                    float nx = dst->x + ex * k2, ny = dst->y + ey * k2;
+                    *dst = *src; dst->x = nx; dst->y = ny;
+                }
+            }
+            sound_events(t, my_index, my_index == 0 ? &a : &b);
+            draw_world(t, &a, &b, my_role, my_index, 0);
             SDL_UpdateTexture(tex, NULL, fb, W * 4);
             SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
             SDL_RenderClear(ren);
@@ -967,8 +1460,8 @@ int main(int argc, char **argv)
             /* menus: the room glimmers behind, lit by a wandering lantern */
             NP a = { 256 + 60 * sinf((float)t * 0.3f), 210 + 30 * sinf((float)t * 0.21f), (float)t * 0.2f, 0 };
             NP b = { -100, -100, 0, 0 };
-            G.radius = 110; G.brazier = 0; G.host_role = LANTERN; G.ping_t = G.call_t = 0;
-            draw_world(t, &a, &b, LANTERN, 1);
+            memset(&G, 0, sizeof(G)); G.radius = 110;
+            draw_world(t, &a, &b, LANTERN, 1, 1);
             SDL_UpdateTexture(tex, NULL, fb, W * 4);
             SDL_RenderClear(ren);
             SDL_RenderCopy(ren, tex, NULL, NULL);

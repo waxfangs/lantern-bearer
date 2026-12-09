@@ -1,8 +1,12 @@
-LANTERN BEARER - connection test (v0.1)
-=======================================
+LANTERN BEARER - first fight (v0.2)
+===================================
 
-Two Bricks on the same Wi-Fi find each other and both players walk one crypt
-room together. One carries the lantern, the other the sword.
+Two Bricks on the same Wi-Fi find each other and fight waves of monsters in
+one crypt room. One carries the lantern, the other the sword.
+
+Hollows shamble out of the dark and raise their arms before they strike.
+Skitterers circle just outside the light, then lunge - raise the lantern to
+drive them off. If someone falls, the other stands by them and holds X.
 
 INSTALL
 -------
@@ -21,9 +25,10 @@ PLAYING
 2. On one Brick choose "Host a game". Left/Right picks your role.
 3. On the other choose "Join a game", pick the host, press A.
 
-Lantern:  A raise lantern (wider light, more oil)   R dim   Y ping danger
-          X at the brazier: light it / refill oil
-Sword:    A strike   Y call for light
+Lantern:  A raise lantern (wider light, more oil, scares skitterers)
+          R dim   Y ping the nearest monster   X at the brazier: light / refill
+Sword:    A strike   B shield (blocks from the front)   Y call for light
+Both:     X next to a fallen partner (hold) to lift them back up
 Both:     D-pad or left stick to move.   Select + Start quits.
 
 The lantern sees glowing eyes in the dark. The sword only sees what is lit.
