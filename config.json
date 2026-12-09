@@ -1,0 +1,6 @@
+{
+    "label": "Lantern Bearer",
+    "icon": "icon.png",
+    "launch": "launch.sh",
+    "description": "Two-player co-op over Wi-Fi (connection test)"
+}

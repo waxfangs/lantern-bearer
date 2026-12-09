@@ -1,0 +1,26 @@
+name: Build Lantern Bearer
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bake fonts and icon
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-pil fonts-dejavu-core
+          python3 bake_fonts.py font_data.h
+          python3 make_icon.py
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - name: Build for ARM64 (Brick Pro stock OS + Knulli)
+        run: sh build-docker.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lantern-bearer
+          path: dist
